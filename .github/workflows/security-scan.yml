@@ -55,31 +55,38 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: market
-      - name: Checkout target source without credentials
+      - id: checkout
+        name: Checkout target source without credentials
+        working-directory: market
         shell: bash
         env:
           TARGET_REPOSITORY: ${{ matrix.target.fullName }}
-          GIT_TERMINAL_PROMPT: '0'
-          GIT_LFS_SKIP_SMUDGE: '1'
+          TARGET_ID: ${{ matrix.target.id }}
         run: |
           # Do not use actions/checkout for untrusted targets: its cleanup runs
           # `git submodule foreach`, which fails on repositories with malformed
           # or missing .gitmodules entries before the scanner can run.
-          git init --quiet target
-          git -C target remote add origin "https://github.com/${TARGET_REPOSITORY}.git"
-          git -C target -c protocol.version=2 fetch --depth=1 --no-tags origin HEAD
-          git -C target checkout --quiet --detach FETCH_HEAD
+          # Unavailable, private, or empty repositories emit a bounded receipt
+          # so they back off instead of blocking the hourly queue.
+          node scripts/security-checkout.mjs \
+            --repository "$TARGET_REPOSITORY" \
+            --dest ../target \
+            --failure-out "$RUNNER_TEMP/${TARGET_ID}.json"
       - name: Scan source without executing it
+        if: steps.checkout.outputs.ok == 'true'
         working-directory: market
         shell: bash
+        env:
+          TARGET_REPOSITORY: ${{ matrix.target.fullName }}
+          TARGET_ID: ${{ matrix.target.id }}
+          TARGET_COMMIT: ${{ steps.checkout.outputs.commit }}
         run: |
-          commit="$(git -C ../target rev-parse HEAD)"
           node scripts/static-security.mjs \
             --path ../target \
-            --repository "${{ matrix.target.fullName }}" \
-            --commit "$commit" \
+            --repository "$TARGET_REPOSITORY" \
+            --commit "$TARGET_COMMIT" \
             --compatibility ../target/.dsh/compatibility.json \
-            --out "$RUNNER_TEMP/${{ matrix.target.id }}.json"
+            --out "$RUNNER_TEMP/${TARGET_ID}.json"
       - name: Upload static-security receipt
         uses: actions/upload-artifact@v4
         with:
@@ -90,7 +97,7 @@ jobs:
 
   publish:
     needs: [select, scan]
-    if: always() && needs.select.outputs.hasTargets == 'true'
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.select.outputs.hasTargets == 'true' }}
     permissions:
       contents: write
     runs-on: ubuntu-latest

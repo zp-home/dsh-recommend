@@ -32,17 +32,25 @@ function checkedAt(record) {
  */
 export function selectSecurityTargets(plugins, index, limit, now = Date.now(), intervalMs = DEFAULT_RESCAN_INTERVAL_MS) {
   const records = index?.plugins && typeof index.plugins === 'object' ? index.plugins : {}
+  const failures = index?.scanFailures && typeof index.scanFailures === 'object' ? index.scanFailures : {}
   const candidates = (Array.isArray(plugins) ? plugins : [])
     .filter((plugin) => plugin && !plugin.excluded && typeof plugin.fullName === 'string' && NAME_PATTERN.test(plugin.fullName))
     .map((plugin) => {
       const checked = checkedAt(records[plugin.fullName])
       const pushed = dateValue(plugin.pushedAt)
+      const failure = failures[plugin.fullName]
+      const failedAt = dateValue(failure?.failedAt)
+      const retryAfter = dateValue(failure?.retryAfter)
+      const pushedSinceFailure = failedAt !== null && pushed !== null && pushed > failedAt
+      const inCooldown = retryAfter !== null && now < retryAfter && !pushedSinceFailure
+      const retried = failedAt !== null && !pushedSinceFailure
       const age = checked === null ? Number.POSITIVE_INFINITY : Math.max(0, now - checked)
       const changed = checked !== null && pushed !== null && pushed > checked
-      return { plugin, age, missing: checked === null, changed }
+      return { plugin, age, missing: checked === null, changed, inCooldown, retried }
     })
-    .filter((entry) => entry.missing || entry.changed || entry.age >= intervalMs)
+    .filter((entry) => !entry.inCooldown && (entry.missing || entry.changed || entry.age >= intervalMs))
     .sort((left, right) => {
+      if (left.retried !== right.retried) return left.retried ? 1 : -1
       if (left.missing !== right.missing) return left.missing ? -1 : 1
       if (left.changed !== right.changed) return left.changed ? -1 : 1
       if (right.plugin.score !== left.plugin.score) return (right.plugin.score ?? 0) - (left.plugin.score ?? 0)

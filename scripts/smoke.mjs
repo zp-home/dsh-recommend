@@ -14,7 +14,8 @@ import { extractRepoRefs, pageBudgetForTotal, splitTopicShard, topicQueryForShar
 import { badgeColor, runBadge } from './badge.mjs'
 import { scanPluginSource, readCompatibilityAttestation, validateCompatibilityAttestationForSource } from './static-security.mjs'
 import { selectSecurityTargets } from './security-queue.mjs'
-import { mergeSecurityReceipts } from './merge-security-receipts.mjs'
+import { mergeSecurityReceipts, receiptFiles, verificationIndexDocument } from './merge-security-receipts.mjs'
+import { classifyCheckoutError, createUnavailableReceipt } from './security-checkout.mjs'
 
 let n = 0
 function t(name, fn) {
@@ -185,8 +186,78 @@ t('徽章颜色分档', () => {
     now,
   )
   equal(campaignTargets.length, 1200)
+
+  const backoffTargets = selectSecurityTargets([
+    { fullName: 'owner/dead-cooldown', score: 0.99, pushedAt: '2026-08-20T00:00:00.000Z', excluded: null },
+    { fullName: 'owner/dead-expired', score: 0.98, pushedAt: '2026-08-20T00:00:00.000Z', excluded: null },
+    { fullName: 'owner/revived', score: 0.95, pushedAt: '2026-09-01T00:00:00.000Z', excluded: null },
+    { fullName: 'owner/live-fresh', score: 0.50, pushedAt: '2026-08-25T00:00:00.000Z', excluded: null },
+  ], {
+    plugins: {},
+    scanFailures: {
+      'owner/dead-cooldown': { reason: 'repository-unavailable', failedAt: '2026-08-30T00:00:00.000Z', retryAfter: '2026-09-06T00:00:00.000Z', attempts: 1 },
+      'owner/dead-expired': { reason: 'repository-unavailable', failedAt: '2026-08-20T00:00:00.000Z', retryAfter: '2026-08-27T00:00:00.000Z', attempts: 1 },
+      'owner/revived': { reason: 'repository-unavailable', failedAt: '2026-08-30T00:00:00.000Z', retryAfter: '2026-09-06T00:00:00.000Z', attempts: 1 },
+    },
+  }, 6, now)
+  equal(backoffTargets.map((entry) => entry.fullName).join(','), 'owner/revived,owner/live-fresh,owner/dead-expired')
   n += 1
-  console.log('  ✓ 安全队列：优先选择新 revision、过期或缺失的未排除插件')
+  console.log('  ✓ 安全队列：优先选择新 revision、过期或缺失的未排除插件，并跳过冷却中的不可达仓库')
+}
+
+{
+  equal(classifyCheckoutError("fatal: could not read Username for 'https://github.com': terminal prompts disabled"), 'repository-unavailable')
+  equal(classifyCheckoutError('remote: Repository not found.'), 'repository-unavailable')
+  equal(classifyCheckoutError('remote: Repository access blocked'), 'repository-unavailable')
+  equal(classifyCheckoutError("fatal: couldn't find remote ref HEAD"), 'empty-repository')
+  equal(classifyCheckoutError('fatal: unable to access https://github.com/a/b.git: The requested URL returned error: 502'), 'checkout-failed')
+
+  const missingDir = await receiptFiles(join(tmpdir(), `dsh-recommend-nonexistent-${Date.now()}`))
+  equal(missingDir.length, 0, 'missing receipts directory must return empty list instead of ENOENT')
+
+  const fail1 = createUnavailableReceipt({ repository: 'owner/deleted', reason: 'repository-unavailable', checkedAt: '2026-09-01T00:00:00.000Z' })
+  const failTransient = createUnavailableReceipt({ repository: 'owner/flaky', reason: 'checkout-failed', checkedAt: '2026-09-01T00:00:00.000Z' })
+  const badFail = { ...fail1, repository: 'bad repo', reason: 'unknown' }
+  const firstMerge = mergeSecurityReceipts({}, [fail1, failTransient, badFail], '2026-09-01T00:01:00.000Z')
+  equal(firstMerge.merged, 0)
+  equal(firstMerge.recordedFailures, 2)
+  equal(firstMerge.scanFailures['owner/deleted'].attempts, 1)
+  equal(firstMerge.scanFailures['owner/deleted'].retryAfter, '2026-09-08T00:00:00.000Z')
+  equal(firstMerge.scanFailures['owner/flaky'].retryAfter, '2026-09-01T06:00:00.000Z')
+  ok(!('owner/deleted' in firstMerge.plugins), 'unavailable receipt must not fabricate staticSecurity evidence')
+
+  const duplicateMerge = mergeSecurityReceipts(firstMerge, [fail1], '2026-09-01T00:02:00.000Z')
+  equal(duplicateMerge.recordedFailures, 0, 're-merging the same failure timestamp must be idempotent')
+
+  const fail2 = createUnavailableReceipt({ repository: 'owner/deleted', reason: 'repository-unavailable', checkedAt: '2026-09-09T00:00:00.000Z' })
+  const secondMerge = mergeSecurityReceipts(firstMerge, [fail2], '2026-09-09T00:01:00.000Z')
+  equal(secondMerge.scanFailures['owner/deleted'].attempts, 2)
+  equal(secondMerge.scanFailures['owner/deleted'].retryAfter, '2026-09-23T00:00:00.000Z')
+
+  const recovered = mergeSecurityReceipts(secondMerge, [{
+    format: 'dsh-plugin-verification/v1',
+    kind: 'static-security',
+    repository: 'owner/deleted',
+    commit: '0123456789abcdef',
+    checkedAt: '2026-09-10T00:00:00.000Z',
+    scannerVersion: 14,
+    rulesetVersion: '2026-22',
+    status: 'passed',
+    risk: 'low',
+    scannedFiles: 1,
+    findings: [],
+    truncated: false,
+  }], '2026-09-10T00:01:00.000Z')
+  equal(recovered.merged, 1)
+  ok(!('owner/deleted' in recovered.scanFailures), 'a newer successful scan must clear previous failure backoff')
+
+  const staleFailure = createUnavailableReceipt({ repository: 'owner/deleted', reason: 'repository-unavailable', checkedAt: '2026-09-09T12:00:00.000Z' })
+  const ignoredStale = mergeSecurityReceipts(recovered, [staleFailure], '2026-09-10T00:02:00.000Z')
+  equal(ignoredStale.recordedFailures, 0, 'an older failure must not override a newer successful scan')
+  ok('scanFailures' in verificationIndexDocument(ignoredStale), 'non-empty scanFailures must be serialized')
+  ok(!('scanFailures' in verificationIndexDocument({ format: 'dsh-plugin-verification-index/v1', updatedAt: '2026-09-10T00:02:00.000Z', plugins: {}, scanFailures: {} })), 'empty scanFailures should be omitted')
+  n += 1
+  console.log('  ✓ 不可达仓库处理：错误分类、指数退避、恢复清理与空目录容错')
 }
 
 {

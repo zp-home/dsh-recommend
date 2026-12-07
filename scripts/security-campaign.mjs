@@ -2,19 +2,17 @@
  * security-campaign.mjs - Run a bounded source-only marketplace scan campaign.
  * Target repositories are cloned without credentials and their code is never run.
  */
-import { execFile as execFileCallback } from 'node:child_process'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { promisify } from 'node:util'
-import { mergeSecurityReceipts } from './merge-security-receipts.mjs'
+import { mergeSecurityReceipts, verificationIndexDocument } from './merge-security-receipts.mjs'
 import { buildSiteData } from './build-site-data.mjs'
+import { checkoutTargetSource, UNAVAILABLE_KIND } from './security-checkout.mjs'
 import { selectSecurityTargets } from './security-queue.mjs'
 import { scanPluginSource, validateCompatibilityAttestationForSource } from './static-security.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
-const execFile = promisify(execFileCallback)
 const BATCH_SIZE = 12
 const MAX_BATCHES = 100
 
@@ -40,26 +38,13 @@ async function readJson(path, fallback) {
 
 async function targetReceipt(target, root, sequence) {
   const source = join(root, `${String(sequence).padStart(4, '0')}-${target.id}`)
-  const gitOptions = {
-    cwd: root,
-    env: { ...process.env, GIT_LFS_SKIP_SMUDGE: '1', GIT_TERMINAL_PROMPT: '0' },
-    maxBuffer: 1024 * 1024,
-  }
 
   try {
-    await execFile('git', [
-      '-c', 'credential.helper=',
-      '-c', 'http.https://github.com/.extraheader=',
-      '-c', 'filter.lfs.smudge=',
-      '-c', 'filter.lfs.required=false',
-      'clone', '--depth', '1', '--no-tags', '--no-recurse-submodules',
-      `https://github.com/${target.fullName}.git`, source,
-    ], gitOptions)
-    const { stdout } = await execFile('git', ['-C', source, 'rev-parse', 'HEAD'], gitOptions)
-    const commit = stdout.trim()
-    const receipt = await scanPluginSource(source, { repository: target.fullName, commit })
+    const checkout = await checkoutTargetSource({ repository: target.fullName, dest: source })
+    if (!checkout.ok) return checkout.receipt
+    const receipt = await scanPluginSource(source, { repository: target.fullName, commit: checkout.commit })
     const compatibility = await readJson(join(source, '.dsh', 'compatibility.json'), null)
-    const attestation = await validateCompatibilityAttestationForSource(source, compatibility, commit, target.fullName)
+    const attestation = await validateCompatibilityAttestationForSource(source, compatibility, checkout.commit, target.fullName)
     if (attestation !== null) receipt.publisherCompatibility = attestation
     return receipt
   } finally {
@@ -80,6 +65,8 @@ async function main() {
   const tempRoot = await mkdtemp(join(tmpdir(), 'dsh-security-campaign-'))
   const receipts = []
   let next = 0
+  let completed = 0
+  let unavailable = 0
   let failures = 0
 
   await mkdir(receiptDir, { recursive: true })
@@ -94,7 +81,13 @@ async function main() {
           const receipt = await targetReceipt(target, tempRoot, index)
           receipts.push(receipt)
           await writeFile(join(receiptDir, `${String(index).padStart(4, '0')}-${target.id}.json`), `${JSON.stringify(receipt)}\n`, 'utf8')
-          console.log(`completed ${index + 1}/${targets.length}: ${target.fullName}`)
+          if (receipt.kind === UNAVAILABLE_KIND) {
+            unavailable += 1
+            console.warn(`unavailable ${index + 1}/${targets.length}: ${target.fullName} (${receipt.reason})`)
+          } else {
+            completed += 1
+            console.log(`completed ${index + 1}/${targets.length}: ${target.fullName}`)
+          }
         } catch {
           failures += 1
           console.warn(`failed ${index + 1}/${targets.length}: ${target.fullName}`)
@@ -107,9 +100,11 @@ async function main() {
   }
 
   const merged = mergeSecurityReceipts(await readJson(out, {}), receipts)
-  await writeFile(out, `${JSON.stringify({ format: merged.format, updatedAt: merged.updatedAt, plugins: merged.plugins }, null, 2)}\n`, 'utf8')
-  await buildSiteData({ dataDir: dirname(out) })
-  console.log(`campaign batches=${batches} requested=${limit} selected=${targets.length} completed=${receipts.length} failed=${failures} concurrency=${concurrency} merged=${merged.merged}`)
+  if (merged.merged > 0 || merged.recordedFailures > 0) {
+    await writeFile(out, `${JSON.stringify(verificationIndexDocument(merged), null, 2)}\n`, 'utf8')
+    await buildSiteData({ dataDir: dirname(out) })
+  }
+  console.log(`campaign batches=${batches} requested=${limit} selected=${targets.length} completed=${completed} unavailable=${unavailable} failed=${failures} concurrency=${concurrency} merged=${merged.merged} recordedFailures=${merged.recordedFailures}`)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
