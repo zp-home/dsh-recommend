@@ -1,6 +1,6 @@
 {
   "format": "dsh-plugin-verification-index/v1",
-  "updatedAt": "2026-11-25T05:32:23.852Z",
+  "updatedAt": "2026-12-07T04:41:31.817Z",
   "plugins": {
     "Q00/ouroboros": {
       "staticSecurity": {
@@ -1350694,6 +1350694,44 @@
         "scannerVersion": 14,
         "rulesetVersion": "2026-22"
       }
+    }
+  },
+  "scanFailures": {
+    "Nanmu-del/dsh-plan-toggle": {
+      "reason": "repository-unavailable",
+      "failedAt": "2026-12-07T04:40:24.882Z",
+      "retryAfter": "2026-12-14T04:40:24.882Z",
+      "attempts": 1
+    },
+    "bainianling/dsh-jailbreak-mode": {
+      "reason": "repository-unavailable",
+      "failedAt": "2026-12-07T04:40:24.581Z",
+      "retryAfter": "2026-12-14T04:40:24.581Z",
+      "attempts": 1
+    },
+    "heyadhithya/fullstack-expert": {
+      "reason": "repository-unavailable",
+      "failedAt": "2026-12-07T04:40:25.076Z",
+      "retryAfter": "2026-12-14T04:40:25.076Z",
+      "attempts": 1
+    },
+    "taikaikaikai-pixel/dsh-tap": {
+      "reason": "repository-unavailable",
+      "failedAt": "2026-12-07T04:40:24.694Z",
+      "retryAfter": "2026-12-14T04:40:24.694Z",
+      "attempts": 1
+    },
+    "xiaomao49/dsh-model-probe": {
+      "reason": "repository-unavailable",
+      "failedAt": "2026-12-07T04:40:24.969Z",
+      "retryAfter": "2026-12-14T04:40:24.969Z",
+      "attempts": 1
+    },
+    "zzdhsxk/dsh-session-migration-repair": {
+      "reason": "repository-unavailable",
+      "failedAt": "2026-12-07T04:40:25.169Z",
+      "retryAfter": "2026-12-14T04:40:25.169Z",
+      "attempts": 1
     }
   }
 }
